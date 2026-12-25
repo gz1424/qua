@@ -1,5 +1,5 @@
 /**
- * 闪卡的真机走查：写卡 → 复习 → 撤销 → 关掉重开，进度还在。
+ * 闪卡的真机走查：写卡 → 复习 → 撤销 → 拖动、改大小、点空白 → 关掉重开，进度和窗口位置都还在。
  *
  * 单测管判据，这里管接线：角标数字由宿主进程数、复习记录真的落进 `qua.db`、
  * 重开后没打开过那篇笔记也看得到进度。先 `build:test` 与 `build:electron`，再
@@ -39,6 +39,67 @@ const until = (page, fn, arg) => page.waitForFunction(fn, arg, { timeout: 8000 }
 const face = (page, want) => until(page, (w) => document.querySelector('.card-review')?.dataset.face === w, want)
 const badgeIs = (page, want) => until(page, (w) => (document.querySelector('.pin-btn[data-count]')?.dataset.count ?? '0') === w, want)
 
+const windowBox = (page) => page.locator('.card-window').boundingBox()
+const near = (a, b) => a !== null && b !== null && ['x', 'y', 'width', 'height'].every((k) => Math.abs(a[k] - b[k]) <= 1)
+const gone = (page) => until(page, () => document.querySelector('.card-veil') === null)
+/** 等进场动画停下来再量，否则量到的是半路上的位置 */
+const settled = (page) => until(page, () => document.querySelector('.card-window')?.getAnimations().length === 0)
+async function drag(page, x, y, dx, dy) {
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + dx / 2, y + dy / 2)
+  await page.mouse.move(x + dx, y + dy)
+  await page.mouse.up()
+}
+
+/** 返回收尾时窗口在哪，重开之后拿来比 */
+async function walkWindow(page) {
+  await invoke(page, 'core.card/open')
+  await settled(page)
+  const a = await windowBox(page)
+  await drag(page, a.x + a.width / 2, a.y + 20, -60, -40)
+  const b = await windowBox(page)
+  check('抓抬头能拖', near(b, { ...a, x: a.x - 60, y: a.y - 40 }), [a, b])
+  await drag(page, b.x + b.width, b.y + b.height, -80, 30)
+  const c = await windowBox(page)
+  check('拖右下角改大小', near(c, { ...b, width: b.width - 80, height: b.height + 30 }), [b, c])
+  await drag(page, c.x, c.y + c.height / 2, 50, 0)
+  const d = await windowBox(page)
+  check('拖左边，右边不动', near(d, { ...c, x: c.x + 50, width: c.width - 50 }), [c, d])
+
+  await page.locator('.card-head-btn[data-act="option"]').click()
+  await until(page, () => document.querySelector('.layer') !== null)
+  await page.mouse.click(12, 300)
+  await until(page, () => document.querySelector('.layer') === null)
+  check('菜单开着点空白：只收菜单', (await page.locator('.card-window').count()) === 1)
+  await drag(page, d.x + d.width / 2, d.y + d.height / 2, 12 - d.x - d.width / 2, 0)
+  await page.waitForTimeout(300)
+  check('从窗口里拖到外面松手：不关', (await page.locator('.card-window').count()) === 1)
+  // 系统的拖窗区在页面收到事件之前就把鼠标吃掉，合成点击测不到，只能看有没有登记
+  const region = await page.evaluate(() => getComputedStyle(document.querySelector('.card-veil')).getPropertyValue('-webkit-app-region'))
+  check('压在顶栏上的部分不算拖窗区', region === 'no-drag', region)
+  await page.mouse.click(12, 300)
+  check('点空白处关闭', await gone(page))
+
+  await invoke(page, 'core.card/open')
+  await settled(page)
+  check('再打开还在原处', near(await windowBox(page), d), [d, await windowBox(page)])
+  const ms = await page.evaluate(
+    () =>
+      new Promise((done) => {
+        const veil = document.querySelector('.card-veil')
+        const t0 = performance.now()
+        document.querySelector('.card-head-btn[data-act="close"]').click()
+        const look = () => (veil.isConnected ? requestAnimationFrame(look) : done(Math.round(performance.now() - t0)))
+        look()
+      }),
+  )
+  check(`关闭用了 ${ms} 毫秒，没有等满兜底`, ms < 300, ms)
+  // 偏好是攒一会儿才写盘的
+  await page.waitForTimeout(1200)
+  return d
+}
+
 const findDb = (at) =>
   readdirSync(at).flatMap((f) => {
     const p = join(at, f)
@@ -75,6 +136,8 @@ try {
   check('复习完', await face(page, 'done'), await front(page))
   check('角标清零', await badgeIs(page, '0'), await badge(page))
   await page.keyboard.press('Escape')
+  await gone(page)
+  const placed = await walkWindow(page)
   await app.close()
 
   const db = new DatabaseSync(findDb(dir)[0], { readOnly: true })
@@ -87,6 +150,8 @@ try {
   await until(page, () => document.querySelectorAll('.card-row').length === 2)
   const due = await page.evaluate(() => [...document.querySelectorAll('.card-due-cell')].map((x) => x.textContent))
   check('重开后进度还在', due.length === 2 && due.every((x) => /天后/.test(x)), due)
+  await settled(page)
+  check('重开后窗口还在原处', near(await windowBox(page), placed), [placed, await windowBox(page)])
   await app.close()
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
